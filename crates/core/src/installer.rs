@@ -56,6 +56,26 @@ impl Context<'_> {
     }
 }
 
+/// How many of the installer's last lines explain a failed verification.
+const INSTALLER_TAIL: usize = 20;
+
+/// Blackmagic's installer exits 0 even when it aborts, and the check that notices
+/// (`test -x`) prints nothing: report the installer's last lines as the failure.
+fn explain_with_installer(installer: &Output, verify: &mut Output) {
+    let lines: Vec<&str> = installer
+        .stdout
+        .lines()
+        .chain(installer.stderr.lines())
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    let mut text = lines[lines.len().saturating_sub(INSTALLER_TAIL)..].join("\n");
+    if !verify.stderr.trim().is_empty() {
+        text.push('\n');
+        text.push_str(&verify.stderr);
+    }
+    verify.stderr = text;
+}
+
 fn run(runner: &dyn Runner, kind: StepKind, argv: &[String]) -> Result<Output, Error> {
     runner
         .run(argv)
@@ -118,6 +138,7 @@ pub fn execute(
 ) -> Result<(), Error> {
     let total = steps.len();
     on(Event::Plan(steps.iter().map(|s| s.kind).collect()));
+    let mut installer = None;
     for (index, step) in steps.iter().enumerate() {
         if ctx.cancelled() {
             return Err(Error::Cancelled { kind: step.kind });
@@ -128,7 +149,7 @@ pub fn execute(
             kind: step.kind,
         });
         let start = Instant::now();
-        let out = runner
+        let mut out = runner
             .run_streaming(&step.argv, &mut |line| on(Event::Output(line.to_string())))
             .map_err(|source| Error::Spawn {
                 kind: step.kind,
@@ -148,6 +169,9 @@ pub fn execute(
                 _ => false,
             };
         if !out.success && !recovered {
+            if let (StepKind::Verify, Some(installer)) = (step.kind, &installer) {
+                explain_with_installer(installer, &mut out);
+            }
             return Err(Error::StepFailed {
                 kind: step.kind,
                 output: Box::new(out),
@@ -157,6 +181,9 @@ pub fn execute(
             kind: step.kind,
             elapsed: start.elapsed(),
         });
+        if step.kind == StepKind::InstallResolve {
+            installer = Some(out);
+        }
     }
     Ok(())
 }
@@ -250,6 +277,40 @@ mod tests {
                 .iter()
                 .any(|c| c.get(5).map(String::as_str) == Some("unzip")),
             "nothing runs after the failed step"
+        );
+    }
+
+    /// Blackmagic's installer exits 0 even when it aborts, so only the check after it
+    /// fails; `test -x` prints nothing and the reason is in what the installer said.
+    #[test]
+    fn failed_verification_shows_what_the_installer_said() {
+        let recipe = Recipe::bundled();
+        let steps = plan(&recipe);
+        let step = |kind| steps.iter().find(|s| s.kind == kind).unwrap();
+        let install: Vec<&str> = step(StepKind::InstallResolve)
+            .argv
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let verify: Vec<&str> = step(StepKind::Verify)
+            .argv
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let runner = FakeRunner::default()
+            .respond(&install, "Installation aborted: disk full", true)
+            .respond(&verify, "", false)
+            .respond(&["podman"], "", true)
+            .respond(&["distrobox"], "", true);
+        let (r, _) = collect(&runner, &recipe);
+        let Err(Error::StepFailed { kind, output }) = r else {
+            panic!("expected failure")
+        };
+        assert_eq!(kind, StepKind::Verify);
+        assert!(
+            output.stderr.contains("Installation aborted: disk full"),
+            "{:?}",
+            output.stderr
         );
     }
 
